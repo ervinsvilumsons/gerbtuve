@@ -6,3 +6,18 @@ updates:
     schedule:
       interval: weekly
     target-branch: staging
+  
+  - package-ecosystem: composer
+    directory: /
+    schedule:
+      interval: daily
+    target-branch: staging
+
+    # Disable normal version updates → only security updates
+    open-pull-requests-limit: 0
+    
+    groups:
+      all-composer-dependencies:
+        applies-to: security-updates
+        patterns:
+          - "*"
