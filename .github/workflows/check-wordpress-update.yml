@@ -1,0 +1,208 @@
+name: Check WordPress Core Updates
+
+on:
+  schedule:
+    - cron: '0 8 * * *'   # Every day at 08:00 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Simulate issue creation without opening a GitHub issue'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check-wordpress:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+
+    steps:
+      - name: Checkout staging
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: staging
+          fetch-depth: 1
+
+      - name: Detect PHP version
+        id: php
+        run: |
+          set -euo pipefail
+
+          RAW_VERSION=""
+
+          # 1. Prefer composer.json (.config.platform.php, then .require.php)
+          if [ -f composer.json ]; then
+            RAW_VERSION=$(jq -r '
+              .config.platform.php //
+              .require.php //
+              empty
+            ' composer.json 2>/dev/null || true)
+          fi
+
+          # 2. .php-version
+          if [ -z "$RAW_VERSION" ] && [ -f .php-version ]; then
+            RAW_VERSION=$(tr -d '[:space:]' < .php-version)
+          fi
+
+          # 3. .tool-versions (asdf)
+          if [ -z "$RAW_VERSION" ] && [ -f .tool-versions ]; then
+            RAW_VERSION=$(awk '$1 == "php" { print $2; exit }' .tool-versions)
+          fi
+
+          # Extract first major.minor version token, or fall back to 8.4
+          PHP_VERSION=$(printf '%s' "$RAW_VERSION" | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)
+          PHP_VERSION=${PHP_VERSION:-8.4}
+
+          echo "version=$PHP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Using PHP version: $PHP_VERSION"
+
+      - name: Read installed WordPress version
+        id: current
+        run: |
+          set -euo pipefail
+
+          CURRENT=$(sed -nE "s/^\s*\\\$wp_version\s*=\s*'([^']+)'.*/\1/p" wp-includes/version.php | head -n1)
+
+          if [ -z "$CURRENT" ]; then
+            echo "::error::Could not detect WordPress version from wp-includes/version.php"
+            exit 1
+          fi
+
+          echo "version=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "Installed WordPress: $CURRENT"
+
+      - name: Check latest WordPress version
+        id: latest
+        env:
+          CURRENT: ${{ steps.current.outputs.version }}
+          WP_PHP_VERSION: ${{ steps.php.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl -fsSL --retry 3 --retry-delay 2 \
+            --get \
+            --data-urlencode "version=${CURRENT}" \
+            --data-urlencode "php=${WP_PHP_VERSION}" \
+            --data-urlencode "locale=en_US" \
+            "https://api.wordpress.org/core/version-check/1.7/")
+
+          LATEST=$(printf '%s' "$RESPONSE" | jq -r \
+            '[.offers[]? | select(.response == "upgrade") | .version] | first // empty')
+
+          if [ -z "$LATEST" ]; then
+            echo "No newer compatible WordPress version found."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### WordPress Core Update Check"
+              echo "- **Installed:** \`${CURRENT}\`"
+              echo "- **PHP checked:** \`${WP_PHP_VERSION}\`"
+              echo "- **Status:** Up to date"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "Latest available WordPress: $LATEST"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub issue
+        if: steps.latest.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT: ${{ steps.current.outputs.version }}
+          LATEST: ${{ steps.latest.outputs.version }}
+          PHP_VERSION: ${{ steps.php.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          # Comma-separated lists (leave empty if unused)
+          ISSUE_LABELS: "dependencies,php"
+          ISSUE_ASSIGNEES: ${{ secrets.WP_UPDATE_ASSIGNEE }}
+        run: |
+          set -euo pipefail
+
+          TITLE="WordPress core update available: ${LATEST}"
+
+          BODY=$(cat <<EOF
+          ## WordPress core update available
+
+          A newer compatible WordPress version has been detected on the \`staging\` branch.
+
+          | | Version |
+          |---|---|
+          | **Installed** | \`${CURRENT}\` |
+          | **Available** | \`${LATEST}\` |
+          | **PHP version used for check** | \`${PHP_VERSION}\` |
+
+          Please review the release notes and plan the update.
+
+          - [WordPress release notes](https://wordpress.org/news/category/releases/)
+          - [Changelog](https://wordpress.org/documentation/wordpress-version/${LATEST}/)
+          EOF
+          )
+
+          # Exact match check against open issues to avoid duplicates
+          EXISTS=$(gh issue list \
+            --state open \
+            --limit 100 \
+            --json title \
+            | jq --arg title "$TITLE" '[.[] | select(.title == $title)] | length')
+
+          if [ "$EXISTS" -gt 0 ]; then
+            echo "An open issue for '${TITLE}' already exists."
+            {
+              echo "### WordPress Core Update Check"
+              echo "- **Installed:** \`${CURRENT}\`"
+              echo "- **Available:** \`${LATEST}\`"
+              echo "- **PHP checked:** \`${PHP_VERSION}\`"
+              echo "- **Status:** Issue already open"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "[DRY RUN] Would create issue:"
+            echo "Title: ${TITLE}"
+            echo "Labels: ${ISSUE_LABELS:-<none>}"
+            echo "Assignees: ${ISSUE_ASSIGNEES:-<none>}"
+            echo "---"
+            echo "$BODY"
+            {
+              echo "### WordPress Core Update Check"
+              echo "- **Installed:** \`${CURRENT}\`"
+              echo "- **Available:** \`${LATEST}\`"
+              echo "- **PHP checked:** \`${PHP_VERSION}\`"
+              echo "- **Status:** Dry run — skipped issue creation (\`${TITLE}\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          CMD=(gh issue create --title "$TITLE" --body "$BODY")
+
+          if [ -n "${ISSUE_LABELS// /}" ]; then
+            IFS=',' read -ra RAW_LABELS <<< "$ISSUE_LABELS"
+            for label in "${RAW_LABELS[@]}"; do
+              trimmed=$(printf '%s' "$label" | xargs)
+              [ -n "$trimmed" ] && CMD+=(--label "$trimmed")
+            done
+          fi
+
+          if [ -n "${ISSUE_ASSIGNEES// /}" ]; then
+            IFS=',' read -ra RAW_ASSIGNEES <<< "$ISSUE_ASSIGNEES"
+            for assignee in "${RAW_ASSIGNEES[@]}"; do
+              trimmed=$(printf '%s' "$assignee" | xargs)
+              [ -n "$trimmed" ] && CMD+=(--assignee "$trimmed")
+            done
+          fi
+
+          "${CMD[@]}"
+
+          {
+            echo "### WordPress Core Update Check"
+            echo "- **Installed:** \`${CURRENT}\`"
+            echo "- **Available:** \`${LATEST}\`"
+            echo "- **PHP checked:** \`${PHP_VERSION}\`"
+            echo "- **Status:** Created issue \`${TITLE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
