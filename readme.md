@@ -20,7 +20,7 @@
 | MySQL | [8.4](https://dev.mysql.com/doc/relnotes/mysql/8.4/en/) |
 | PHP | [8.5](https://www.php.net/releases/8.5/en.php) |
 | Ubuntu | [26.04](https://documentation.ubuntu.com/release-notes/26.04/) |
-| WordPress | [7.1](https://wordpress.org/download/releases/7-1/) |
+| WordPress | [7.2](https://wordpress.org/download/releases/7-2/) |
 
 ## 🎨 Design 
 
